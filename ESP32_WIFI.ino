@@ -132,6 +132,8 @@ unsigned long waktuStatusTerakhir = 0;
 // status relay dikirim lewat endpoint terpisah tanpa data sensor.
 bool uplinkSegera = false;
 bool laporRelaySegera = false; // kirim status relay begitu WiFi siap
+bool sinkronRelaySegera = false; // ambil desired state dulu sebelum lapor (restore mati lampu)
+unsigned long waktuSinkronTerakhir = 0;
 
 // ================= LOGGING DENGAN TIMESTAMP =================
 // Waktu diambil dari NTP (WIB, UTC+7). Bila belum sinkron, dipakai uptime
@@ -646,6 +648,65 @@ void eksekusiPerintah(JsonObject c) {
     ackCommand(id);
 }
 
+// ================= SINKRON DESIRED STATE (RESTORE MATI LAMPU) =================
+// Dipanggil sekali setelah boot (dan diulang non-blocking bila server/AP belum
+// siap — router biasanya boot lebih lama dari ESP). Urutan penting: JANGAN
+// laporStatusRelay() sebelum ini, karena RAM masih OFF dan akan menimpa
+// desired di server menjadi OFF. Ambil dulu keinginan terakhir user, terapkan
+// ke NodeMCU via ESP-NOW, baru laporkan hasil aktualnya.
+bool sinkronRelayDariServer() {
+    String resp;
+    int status = httpRequest("GET", "/api/device/desired", "", resp);
+    if (status < 200 || status >= 300) {
+        logLine(String(F("[RESTORE] Gagal ambil desired, status: ")) + status);
+        return false;
+    }
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, resp);
+    if (err) {
+        logLine(String(F("[RESTORE] JSON desired tidak valid: ")) + err.c_str());
+        return false;
+    }
+
+    JsonObject desired = doc["desiredRelay"].as<JsonObject>();
+    bool diterapkan = false;
+    for (int n = 1; n <= 4; n++) {
+        String key = "relay_" + String(n);
+        const char* want = desired[key] | "OFF";
+        bool on = strcmp(want, "ON") == 0;
+        uint8_t* slot = (n == 1) ? &status_relay_1 : (n == 2) ? &status_relay_2
+                         : (n == 3)           ? &status_relay_3
+                                              : &status_relay_4;
+        if (*slot != (on ? 1 : 0)) {
+            char target[16];
+            snprintf(target, sizeof(target), "RELAY_%d_%s", n, on ? "ON" : "OFF");
+            kirimPerintahKeNodeMCU(target, 0);
+            *slot = on ? 1 : 0;
+            diterapkan = true;
+            logLine(String(F("[RESTORE] ")) + target);
+        }
+    }
+
+    JsonObject dosing = doc["desiredDosing"].as<JsonObject>();
+    if (!dosing.isNull()) {
+        uint16_t t = dosing["targetTds"] | 0;
+        uint16_t v = dosing["volumeAir"] | 0;
+        uint16_t k = dosing["konstantaPupuk"] | 0;
+        if (t > 0 && v > 0 && k > 0) {
+            targetTDS = t;
+            volumeTandon = v;
+            konstantaPupuk = k;
+            logLine(F("[RESTORE] Konfigurasi auto dosing dipulihkan."));
+        }
+    }
+
+    // Laporkan hasil aktual agar server/UI sinkron dan auto-koreksi berhenti.
+    laporStatusRelay();
+    if (!diterapkan) logLine(F("[RESTORE] Relay sudah sesuai desired, tidak ada perubahan."));
+    return true;
+}
+
 // ================= POLLING PERINTAH (GET /api/device/commands) =================
 void pollPerintah() {
     String resp;
@@ -734,17 +795,22 @@ void setup() {
     dht.begin();
     sensors.begin();
 
-    // Uplink & polling pertama hanya bila WiFi sudah tersambung. Jika belum,
-    // loop() akan mengirimnya pada kesempatan berikutnya.
+    // Urutan boot penting (restore mati lampu): sinkronkan dulu keinginan
+    // terakhir user dari server dan terapkan ke NodeMCU, BARU laporkan status.
+    // laporStatusRelay() dengan RAM OFF sebelum sinkron akan menimpa desired
+    // di server kembali menjadi OFF. Jika WiFi/server belum siap (router
+    // biasanya boot lebih lama), loop() mengulanginya non-blocking.
     if (WiFi.status() == WL_CONNECTED) {
+        if (!sinkronRelayDariServer()) {
+            sinkronRelaySegera = true;
+        }
         kirimUplinkSensor();
-        laporStatusRelay(); // sinkronkan state relay server setelah reboot
         reportStatus();     // laporkan revisi WiFi + hasil scan
         pollPerintah();
     } else {
         // WiFi belum siap: kirim segera begitu tersambung (jangan tunggu 60s).
         uplinkSegera = true;
-        laporRelaySegera = true;
+        sinkronRelaySegera = true;
         logLine(F("[HTTP] WiFi belum tersambung, uplink pertama ditunda ke loop()."));
     }
     waktuUplinkTerakhir = millis();
@@ -791,8 +857,21 @@ void loop() {
         kirimUplinkSensor();
     }
 
+    // Sinkron desired tertunda (boot saat router/server belum siap).
+    // Diulang tiap 15 detik sampai berhasil; tidak memblokir loop/ESP-NOW.
+    if (sinkronRelaySegera && WiFi.status() == WL_CONNECTED) {
+        if (sekarang - waktuSinkronTerakhir >= 15000UL) {
+            waktuSinkronTerakhir = sekarang;
+            if (sinkronRelayDariServer()) {
+                sinkronRelaySegera = false;
+            }
+        }
+    }
+
     // Lapor status relay tertunda (mis. saat WiFi baru tersambung).
-    if (laporRelaySegera && WiFi.status() == WL_CONNECTED) {
+    // Dilewati selama sinkronisasi restore masih pending agar RAM OFF
+    // tidak menimpa desired di server sebelum diterapkan.
+    if (laporRelaySegera && !sinkronRelaySegera && WiFi.status() == WL_CONNECTED) {
         laporRelaySegera = false;
         laporStatusRelay();
     }
