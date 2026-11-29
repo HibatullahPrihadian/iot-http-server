@@ -82,6 +82,9 @@ export function useRelayStatus({ enabled = true } = {}) {
     relay_3: 'OFF',
     relay_4: 'OFF',
   })
+  // Keinginan terakhir user dari server (persisten, dipakai restore mati
+  // lampu). Bila berbeda dari aktual -> perangkat sedang memulihkan.
+  const [desired, setDesired] = useState(null)
   const [loading, setLoading] = useState(true)
   const timer = useRef(null)
   const intent = useRef({}) // { relay_n: { value, until } }
@@ -91,6 +94,7 @@ export function useRelayStatus({ enabled = true } = {}) {
       const res = await getRelayStatus()
       if (!res?.success || !res.data) return
 
+      if (res.desired) setDesired(res.desired)
       const now = Date.now()
       const next = {}
       for (const key of ['relay_1', 'relay_2', 'relay_3', 'relay_4']) {
@@ -129,5 +133,5 @@ export function useRelayStatus({ enabled = true } = {}) {
     }
   }, [enabled, fetchRelay])
 
-  return { relays, setRelay, loading, refresh: fetchRelay }
+  return { relays, desired, setRelay, loading, refresh: fetchRelay }
 }

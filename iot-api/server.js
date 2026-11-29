@@ -1,5 +1,7 @@
 const express = require('express');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
 const { InfluxDB, Point } = require('@influxdata/influxdb-client');
 
 // Versi aplikasi (dari package.json service ini; sinkron dengan /VERSION root).
@@ -48,6 +50,79 @@ const DEVICE_TOKEN = process.env.DEVICE_TOKEN || '';
 // --- KUNCI INTERNAL (dipakai hidro-backend untuk endpoint admin perangkat) ---
 const IOT_INTERNAL_KEY = process.env.IOT_INTERNAL_KEY || '';
 
+function normalizeRelayStatus(value) {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === 'string') return value.toUpperCase() === 'ON' ? 'ON' : 'OFF';
+    return Number(value) === 1 ? 'ON' : 'OFF';
+}
+
+// --- DESIRED STATE (PERSISTEN) ---
+// Keinginan terakhir user agar relay/dosing bisa dipulihkan setelah mati
+// lampu. Disimpan sebagai file JSON atomik (write tmp + rename) di volume
+// persisten. Tanpa file ini, restart container menghilangkan seluruh niat
+// user karena commandQueue + relayState hanya in-memory.
+// Lokasi default /app/data (di-mount via docker-compose); override lewat
+// env DESIRED_STATE_PATH untuk dev lokal.
+const DEFAULT_RELAY = { relay_1: 'OFF', relay_2: 'OFF', relay_3: 'OFF', relay_4: 'OFF' };
+const DESIRED_STATE_PATH =
+    process.env.DESIRED_STATE_PATH || path.join('/app', 'data', 'desired-state.json');
+
+let desiredRelay = { ...DEFAULT_RELAY };
+let desiredDosing = null; // { targetTds, volumeAir, konstantaPupuk } atau null bila belum pernah diset
+
+function normalizeDesiredState(raw) {
+    const next = { ...DEFAULT_RELAY };
+    if (raw && typeof raw === 'object' && raw.desiredRelay && typeof raw.desiredRelay === 'object') {
+        for (const key of ['relay_1', 'relay_2', 'relay_3', 'relay_4']) {
+            const val = normalizeRelayStatus(raw.desiredRelay[key]);
+            if (val !== undefined) next[key] = val;
+        }
+    }
+    let dosing = null;
+    if (raw && typeof raw === 'object' && raw.desiredDosing && typeof raw.desiredDosing === 'object') {
+        const t = Number(raw.desiredDosing.targetTds);
+        const v = Number(raw.desiredDosing.volumeAir);
+        const k = Number(raw.desiredDosing.konstantaPupuk);
+        if (Number.isFinite(t) && t > 0 && Number.isFinite(v) && v > 0 && Number.isFinite(k) && k > 0) {
+            dosing = { targetTds: t, volumeAir: v, konstantaPupuk: k };
+        }
+    }
+    return { desiredRelay: next, desiredDosing: dosing };
+}
+
+function loadDesiredState() {
+    try {
+        const raw = JSON.parse(fs.readFileSync(DESIRED_STATE_PATH, 'utf8'));
+        const parsed = normalizeDesiredState(raw);
+        desiredRelay = parsed.desiredRelay;
+        desiredDosing = parsed.desiredDosing;
+        console.log(`[DESIRED] Dimuat dari ${DESIRED_STATE_PATH}: ${JSON.stringify(desiredRelay)}`);
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            console.error(`[DESIRED] Gagal baca ${DESIRED_STATE_PATH}: ${err.message}. Pakai default OFF.`);
+        }
+        desiredRelay = { ...DEFAULT_RELAY };
+        desiredDosing = null;
+    }
+}
+
+function saveDesiredState() {
+    try {
+        fs.mkdirSync(path.dirname(DESIRED_STATE_PATH), { recursive: true });
+        const tmp = `${DESIRED_STATE_PATH}.tmp`;
+        fs.writeFileSync(
+            tmp,
+            JSON.stringify({ desiredRelay, desiredDosing, updatedAt: new Date().toISOString() }, null, 2),
+        );
+        fs.renameSync(tmp, DESIRED_STATE_PATH);
+    } catch (err) {
+        console.error(`[DESIRED] Gagal simpan ${DESIRED_STATE_PATH}: ${err.message}`);
+    }
+}
+
+// Muat sebelum route apa pun memakainya.
+loadDesiredState();
+
 // --- STATUS PERANGKAT (IN-MEMORY) ---
 // Dilaporkan perangkat lewat POST /api/device/status. Key: `<deviceId>:<role>`.
 // Hilang saat container restart; UI menampilkan "tidak diketahui" bila basi.
@@ -69,12 +144,6 @@ const commandQueue = [];
 // jadi tidak ditulis ke InfluxDB; perangkat melaporkannya lewat endpoint
 // terpisah agar tidak memicu uplink sensor penuh.
 let relayState = null; // { relay_1: 'ON'|'OFF', ... } atau null bila belum pernah dilaporkan
-
-function normalizeRelayStatus(value) {
-    if (value === undefined || value === null) return undefined;
-    if (typeof value === 'string') return value.toUpperCase() === 'ON' ? 'ON' : 'OFF';
-    return Number(value) === 1 ? 'ON' : 'OFF';
-}
 
 function enqueue(command) {
     const entry = { id: nextCommandId++, createdAt: new Date().toISOString(), ...command };
@@ -561,6 +630,12 @@ app.post('/api/autodosing/kontrol', (req, res) => {
             volumeAir: Number(volumeAir),
             konstantaPupuk: Number(konstantaPupuk)
         });
+        desiredDosing = {
+            targetTds: Number(targetTds),
+            volumeAir: Number(volumeAir),
+            konstantaPupuk: Number(konstantaPupuk)
+        };
+        saveDesiredState();
         res.json({
             success: true,
             message: "Konfigurasi otomatisasi berhasil masuk antrean."
@@ -589,6 +664,8 @@ app.post('/api/relay/kontrol', (req, res) => {
         }
 
         enqueue({ type: 'relay', idRelay: relayId, status });
+        desiredRelay[`relay_${relayId}`] = status;
+        saveDesiredState();
         res.json({ success: true, message: `Relay ${idRelay} berhasil diubah menjadi ${status}` });
     } catch (error) {
         console.error("Error Kontrol Relay:", error.message);
@@ -597,14 +674,17 @@ app.post('/api/relay/kontrol', (req, res) => {
 });
 
 // 7. Route untuk Mengambil Status Relay Terkini
-// Utamakan state in-memory yang dilaporkan perangkat (endpoint 10). Bila belum
-// pernah dilaporkan, fallback ke InfluxDB agar kompatibel dengan data lama.
+// `data` = status aktual terakhir yang dilaporkan perangkat (atau fallback
+// Influx bila belum pernah ada laporan, agar kompatibel dengan data lama).
+// `desired` selalu diikutkan dari file persisten agar UI bisa menampilkan
+// divergensi (mis. "memulihkan…") saat aktual belum sama dengan keinginan
+// user setelah mati lampu.
 app.get('/api/relay/status', async (req, res) => {
     // Info read-only untuk menu Settings (tanpa membocorkan token).
     const deviceTokenConfigured = Boolean(DEVICE_TOKEN);
 
     if (relayState) {
-        return res.json({ success: true, data: relayState, source: 'device', deviceTokenConfigured });
+        return res.json({ success: true, data: relayState, desired: desiredRelay, source: 'device', deviceTokenConfigured });
     }
 
     const queryApi = client.getQueryApi(org);
@@ -641,9 +721,11 @@ app.get('/api/relay/status', async (req, res) => {
                 complete() { resolve(); },
             });
         });
-        res.json({ success: true, data: statusRelay, source: 'influx', deviceTokenConfigured });
+        res.json({ success: true, data: statusRelay, desired: desiredRelay, source: 'influx', deviceTokenConfigured });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        // Influx tidak terjangkau (mis. baru restart): tetap kembalikan
+        // desired agar UI bisa menampilkan status pemulihan.
+        res.status(500).json({ success: false, error: error.message, desired: desiredRelay });
     }
 });
 
@@ -668,6 +750,9 @@ app.post('/api/device/commands/:id/ack', deviceAuth, (req, res) => {
 
 // 10. Route Perangkat: lapor status relay (payload kecil, TIDAK menulis sensor).
 // Dipakai setelah relay diubah agar UI cepat sinkron tanpa memicu uplink sensor.
+// Pengaman restore: bila aktual yang dilaporkan berbeda dari desired (mis.
+// perangkat baru reboot dan RAM-nya OFF), enqueue perintah koreksi per relay
+// — dengan dedup terhadap antrean agar tidak menumpuk tiap laporan.
 app.post('/api/device/relay-status', deviceAuth, (req, res) => {
     const body = req.body || {};
     const next = { ...(relayState || { relay_1: 'OFF', relay_2: 'OFF', relay_3: 'OFF', relay_4: 'OFF' }) };
@@ -687,7 +772,35 @@ app.post('/api/device/relay-status', deviceAuth, (req, res) => {
 
     relayState = next;
     console.log(`[RELAY] Status diperbarui dari perangkat: ${JSON.stringify(relayState)}`);
-    res.json({ success: true, data: relayState });
+
+    // Enqueue koreksi untuk relay yang belum sesuai keinginan terakhir user.
+    // Dedup hanya terhadap koreksi auto-restore lain (bukan perintah user),
+    // agar perintah user yang belum di-ACK tidak menghalangi koreksi pasca
+    // reboot — justru kasus itu yang harus dipulihkan.
+    const restored = [];
+    for (let idRelay = 1; idRelay <= 4; idRelay++) {
+        const key = `relay_${idRelay}`;
+        const want = desiredRelay[key];
+        if (relayState[key] !== want) {
+            const pending = commandQueue.some(
+                (c) => c.type === 'relay' && Number(c.idRelay) === idRelay && c.status === want && c.autoRestore,
+            );
+            if (!pending) {
+                enqueue({ type: 'relay', idRelay, status: want, autoRestore: true });
+                restored.push(`${key}->${want}`);
+            }
+        }
+    }
+    if (restored.length > 0) {
+        console.log(`[RESTORE] Koreksi di-enqueue: ${restored.join(', ')} (pending: ${commandQueue.length})`);
+    }
+    res.json({ success: true, data: relayState, desired: desiredRelay, restored });
+});
+
+// 10a. Route Perangkat: ambil desired state terakhir (dipakai ESP32 saat boot
+// agar bisa mengembalikan relay/dosing tanpa menunggu perintah baru dari UI).
+app.get('/api/device/desired', deviceAuth, (req, res) => {
+    res.json({ success: true, desiredRelay, desiredDosing });
 });
 
 // 10b. Route admin: kirim config WiFi ke perangkat (dipanggil hidro-backend).

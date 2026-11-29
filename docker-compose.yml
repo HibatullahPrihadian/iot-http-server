@@ -28,6 +28,10 @@ services:
   iot-api:
     build: ./iot-api
     restart: unless-stopped
+    volumes:
+      # Desired state relay/dosing (restore setelah mati lampu). Tanpa volume
+      # ini file /app/data/desired-state.json hilang tiap container recreate.
+      - ./iot-api-data:/app/data
     environment:
       - TZ=Asia/Jakarta
       - DEVICE_TOKEN=${DEVICE_TOKEN:?DEVICE_TOKEN wajib diisi di .env}

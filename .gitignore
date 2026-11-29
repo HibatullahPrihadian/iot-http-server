@@ -17,6 +17,7 @@ data/
 influxdb-data/
 nodered-data/
 hidro-data/
+iot-api-data/
 *.db
 *.db-journal
 *.db-wal
